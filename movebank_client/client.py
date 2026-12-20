@@ -75,6 +75,11 @@ def on_giveup_429(details):
     raise MBRateLimitError(message, response=details.get('value'))
 
 
+def _is_marked_no_retry(exc) -> bool:
+    """True for an exception _call_api marked as not worth retrying."""
+    return getattr(exc, "_mb_no_retry", False)
+
+
 class MovebankClient:
     DEFAULT_CONNECT_TIMEOUT_SECONDS = 3.1
     DEFAULT_DATA_TIMEOUT_SECONDS = 20
@@ -115,6 +120,12 @@ class MovebankClient:
         self.password = kwargs.get("password", settings.MOVEBANK_PASSWORD)
         # Retries and timeouts settings
         self.max_retries = kwargs.get('max_http_retries', self.DEFAULT_CONNECTION_RETRIES)
+        # Whether a call that could not open a connection (connect timeout or
+        # connect error) is tried again by _call_api's retry loop. On by
+        # default. A caller that holds a scarce resource for the length of the
+        # call turns it off, so a call that cannot connect gives up at once;
+        # max_http_retries still sets how often the connection itself is tried.
+        self.retry_connect_failures = kwargs.get('retry_connect_failures', True)
         self.study_attributes_cache = {}
 
         transport = AsyncHTTPTransport(retries=self.max_retries)
@@ -157,14 +168,23 @@ class MovebankClient:
         (httpx.HTTPError, httpx.ReadTimeout, httpx.ConnectTimeout),
         max_tries=3,
         max_time=60,
-        interval=10
+        interval=10,
+        giveup=_is_marked_no_retry
     )
     async def _call_api(self, url: str = "", *, params: tuple = (), cookies=None) -> str:
         """
         Requests Movebank API with ((param1, value1), (param2, value2),).
         Returns the API response as-is. This is to allow on_predicate to evaluate the response.
         """
-        response = await self._session.get(url, params=params, auth=(self.username, self.password), cookies=cookies)
+        try:
+            response = await self._session.get(
+                url, params=params, auth=(self.username, self.password), cookies=cookies)
+        except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
+            if not self.retry_connect_failures:
+                # Raised again as it is, so the caller still sees the httpx
+                # exception; the mark only tells the retry loop to stop.
+                exc._mb_no_retry = True
+            raise
         if httpx.codes.is_success(
                 response.status_code) or response.status_code == 429:  # successful request or rate limited
             return response
